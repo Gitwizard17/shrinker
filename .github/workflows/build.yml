@@ -1,0 +1,31 @@
+# Builds the Docker image on GitHub's servers and publishes it to
+# ghcr.io/<your-github-name>/shrinker:latest every time you change a file.
+name: Build image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:        # adds a "Run workflow" button on the Actions tab
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build and publish
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"     # registry names must be lowercase
+          IMAGE="ghcr.io/$OWNER/shrinker"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:latest" -t "$IMAGE:${GITHUB_SHA::7}" .
+          docker push --all-tags "$IMAGE"
+          echo "Published $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"

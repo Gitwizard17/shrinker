@@ -1,0 +1,35 @@
+# Shrinker for TrueNAS SCALE
+# Paste into: Apps > Discover Apps > (three dots) > Install via YAML
+# Change everything marked CHANGE.
+
+services:
+  shrinker:
+    image: ghcr.io/gitwizard17/shrinker:latest
+    pull_policy: always            # get the newest version every time the app restarts
+    restart: unless-stopped
+    user: "568:568"                # CHANGE: UID:GID of the user that owns your media (same as Duplicate Finder)
+    ports:
+      - "8766:8766"                # open http://<nas-ip>:8766
+    environment:
+      SHRINKER_USERNAME: "chris"        # CHANGE: username for the web page (remove this line to allow any)
+      SHRINKER_PASSWORD: "change-me"    # CHANGE: password for the web page
+      TZ: "America/Los_Angeles"         # CHANGE: your time zone, so the nightly window uses your clock
+      # NVIDIA GPU. Remove these two lines and the deploy: block if you have no NVIDIA card (it'll use the CPU).
+      NVIDIA_VISIBLE_DEVICES: "all"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility"
+    volumes:
+      - shrinker-data:/data           # queue, settings, scan cache
+      # Your videos. Must be writable (no :ro) so new files can replace the originals.
+      - /mnt/tank/media/Movies:/media/Movies              # CHANGE
+      - /mnt/tank/media/TV:/media/TV                      # CHANGE
+    deploy:                            # gives the app the NVIDIA GPU (needs NVIDIA drivers installed in TrueNAS)
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command: ["/media"]
+
+volumes:
+  shrinker-data:
