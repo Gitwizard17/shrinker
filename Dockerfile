@@ -7,7 +7,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY shrinker.py engine.py /app/
+COPY *.py /app/
 
 # /data holds the queue, settings and scan cache; writable by any user so a plain Docker volume works
 RUN mkdir -p /data && chmod 777 /data

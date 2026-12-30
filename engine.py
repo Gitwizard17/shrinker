@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -50,7 +51,13 @@ DEFAULTS = {
     "encoder": "auto",         # "auto", "nvenc" or "x265"
     "paused": False,
     "auto_queue": False,       # add new matching files to the queue after every scan
+    "plex_url": "",            # e.g. http://192.168.1.10:32400
+    "plex_token": "",
+    "plex_pause_transcode": True,   # pause while Plex is transcoding video (it needs the GPU)
+    "plex_wait_playing": True,      # postpone files someone is watching; never swap one mid-movie
+    "plex_scan": True,              # ask Plex to rescan the folder after a swap
 }
+STRS = {"plex_url", "plex_token"}
 LIMITS = {"cq": (15, 35), "min_mbps_1080": (1, 100), "min_mbps_720": (1, 100),
           "ceiling_gb_1080": (1, 100), "ceiling_gb_720": (1, 100), "eac3_kbps": (256, 1024),
           "start_hour": (0, 23), "end_hour": (0, 23), "min_free_gb": (10, 5000)}
@@ -79,6 +86,8 @@ def clean_settings(new, old=None):
         elif k in CHOICES:
             if v in CHOICES[k]:
                 s[k] = v
+        elif k in STRS:
+            s[k] = str(v or "").strip()[:500]
         else:
             s[k] = bool(v)
     return s
@@ -167,6 +176,13 @@ def detect_encoders(ffmpeg):
     return out
 
 
+def rate_args(name, cq, bitrate=None):
+    """Constant quality (bitrate None) or a capped bitrate, for hevc_nvenc or libx265."""
+    if bitrate:
+        return ["-b:v", str(bitrate), "-maxrate", str(bitrate * 2), "-bufsize", str(bitrate * 4)]
+    return ["-cq", str(cq), "-b:v", "0"] if name == "nvenc" else ["-crf", str(cq - 2)]
+
+
 def ffprobe_json(ffprobe, path):
     r = subprocess.run([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
                        capture_output=True, timeout=180)
@@ -204,7 +220,11 @@ class Shrinker:
         self.cancel_flag = False
         self.waiting = "Starting up…"
         self.hwdec = True                  # decode on the GPU too, until it fails once
+        self.plex = None                   # plex.Plex, set by the app
+        self.suspended = False             # ffmpeg is frozen while Plex transcodes
+        self.resumed_at = 0
         threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._gpu_guard, daemon=True).start()
 
     # ------------------------------------------------ settings & API
 
@@ -218,6 +238,8 @@ class Shrinker:
     def save_settings(self, new):
         with self.lock:
             redetect = "encoder" in (new or {})
+            if new and not new.get("plex_token"):
+                new = {k: v for k, v in new.items() if k != "plex_token"}       # blank field = keep the saved token
             self.settings = clean_settings(new, self.settings)
             tmp = self.settings_path + ".tmp"
             with open(tmp, "w") as f:
@@ -306,6 +328,11 @@ class Shrinker:
             self.cancel_flag = True
             if self.proc and self.proc.poll() is None:
                 self.proc.kill()
+                if self.suspended:
+                    try:
+                        os.kill(self.proc.pid, signal.SIGCONT)
+                    except OSError:
+                        pass
         return {"ok": True}
 
     def snapshot(self):
@@ -322,7 +349,9 @@ class Shrinker:
             enc = "CPU x265 (slow: expect several hours per movie)"
         else:
             enc = info
-        return {"settings": self.settings, "jobs": jobs, "current": cur, "waiting": self.waiting,
+        settings = dict(self.settings, plex_token="", plex_token_set=bool(self.settings["plex_token"]))
+        return {"settings": settings, "jobs": jobs, "suspended": self.suspended,
+                "plex": self.plex.snapshot() if self.plex else {"configured": False}, "current": cur, "waiting": self.waiting,
                 "encoder": enc, "encoder_ok": bool(name),
                 "nvenc_error": e.get("nvenc_error") if name != "nvenc" else None,
                 "saved": sum((j["before"] or 0) - (j["after"] or 0) for j in done), "done": len(done),
@@ -370,11 +399,21 @@ class Shrinker:
             self.waiting = f"Waiting for the {s['start_hour']}:00–{s['end_hour']}:00 window " \
                            f"(it's {time.strftime('%H:%M')} on the NAS)"
             return None
+        plex = self.plex if self.plex and self.plex.configured() else None
+        if plex and s["plex_pause_transcode"] and plex.busy_transcoding():
+            self.waiting = "Waiting: Plex is transcoding for " + ", ".join(plex.busy_transcoding())
+            return None
         with self.lock:
             jobs = [dict(r) for r in self.db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY before DESC")]
         if not jobs:
             self.waiting = "Queue is empty"
             return None
+        if plex and s["plex_wait_playing"]:
+            watched = [j for j in jobs if plex.watcher(j["path"])]
+            jobs = [j for j in jobs if not plex.watcher(j["path"])]
+            if not jobs:
+                self.waiting = f"Waiting: {plex.watcher(watched[0]['path'])} is watching the next file"
+                return None
         short = None
         for j in jobs:                                  # biggest file first, if there's room for it
             try:
@@ -512,16 +551,56 @@ class Shrinker:
 
         self._verify(otmp, st.st_size, dur, len(audio), len(subs))
         after = os.path.getsize(otmp)
+        self._wait_not_playing(src, s)
         new = self._replace(src, otmp, st, base, s)
+        if self.plex and s["plex_scan"] and self.plex.scan_folder(new):
+            notes.append("Plex updated")
         return new, after, ", ".join(notes)
 
+    def _wait_not_playing(self, src, s):
+        """Never swap a file while someone is watching it (up to 8 hours, then go ahead)."""
+        t0 = time.time()
+        while self.plex and s["plex_wait_playing"] and time.time() - t0 < 8 * 3600:
+            who = self.plex.watcher(src)
+            if not who:
+                return
+            self._phase(f"Done and checked - waiting for {who} to finish watching before swapping")
+            for _ in range(15):
+                if self.cancel_flag:
+                    raise Cancelled()
+                time.sleep(2)
+
+    def _gpu_guard(self):
+        """Freeze ffmpeg while Plex is transcoding video, and thaw it when Plex is done."""
+        while True:
+            time.sleep(5)
+            try:
+                proc = self.proc
+                plex = self.plex
+                want = bool(proc and proc.poll() is None and plex and plex.configured()
+                            and self.settings["plex_pause_transcode"] and plex.busy_transcoding())
+                if want and not self.suspended:
+                    os.kill(proc.pid, signal.SIGSTOP)
+                    self.suspended = True
+                    with self.lock:
+                        if self.cur:
+                            self.cur["paused_for"] = ", ".join(plex.busy_transcoding())
+                    print("  shrink: paused - Plex is transcoding", flush=True)
+                elif self.suspended and not want:
+                    if proc and proc.poll() is None:
+                        os.kill(proc.pid, signal.SIGCONT)
+                    self.suspended, self.resumed_at = False, time.time()
+                    with self.lock:
+                        if self.cur:
+                            self.cur.pop("paused_for", None)
+                    print("  shrink: resumed", flush=True)
+            except ProcessLookupError:
+                self.suspended = False
+            except Exception:
+                traceback.print_exc()
+
     def _encode(self, src, vs, out, name, enc, dur, s, bitrate, phase):
-        if name == "nvenc":
-            rate = ["-cq", str(s["cq"]), "-b:v", "0"] if bitrate is None else \
-                ["-b:v", str(bitrate), "-maxrate", str(bitrate * 2), "-bufsize", str(bitrate * 4)]
-        else:
-            rate = ["-crf", str(s["cq"] - 2)] if bitrate is None else \
-                ["-b:v", str(bitrate), "-maxrate", str(bitrate * 2), "-bufsize", str(bitrate * 4)]
+        rate = rate_args(name, s["cq"], bitrate)
         for hw in ([True, False] if name == "nvenc" and self.hwdec else [False]):
             cmd = ["-i", src, "-map", f"0:{vs['index']}", "-an", "-sn", "-dn", "-map_metadata", "-1",
                    "-map_chapters", "-1"] + enc["args"] + rate + ["-max_muxing_queue_size", "4096", out]
@@ -571,7 +650,8 @@ class Shrinker:
             with self.lock:
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
             proc, last, t0 = self.proc, time.time(), time.time()
-            watchdog = threading.Thread(target=self._watchdog, args=(proc, lambda: last), daemon=True)
+            watchdog = threading.Thread(target=self._watchdog, args=(proc, lambda: max(last, self.resumed_at)),
+                                        daemon=True)
             watchdog.start()
             prog = {}
             for line in proc.stdout:
@@ -599,10 +679,9 @@ class Shrinker:
         if proc.returncode:
             raise RuntimeError("ffmpeg: " + (msg.splitlines()[-1] if msg else f"exit code {proc.returncode}"))
 
-    @staticmethod
-    def _watchdog(proc, last):
+    def _watchdog(self, proc, last):
         while proc.poll() is None:
-            if time.time() - last() > 900:              # no progress for 15 minutes: it's stuck
+            if not self.suspended and time.time() - last() > 900:   # no progress for 15 minutes: it's stuck
                 proc.kill()
                 return
             time.sleep(30)

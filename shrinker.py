@@ -29,6 +29,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import engine
+import plex as plexmod
+import tester
 
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".mpg", ".mpeg",
               ".ts", ".m2ts", ".webm", ".flv", ".divx"}
@@ -512,7 +514,7 @@ PAGE = r"""<!doctype html>
  .sgrid label{display:block;font-size:13px} .sgrid .h{font-weight:600;margin-bottom:4px} .sgrid .d{color:var(--dim);font-size:12px;margin-top:3px}
  .sgrid input[type=number]{font:inherit;width:70px;padding:4px 6px;border:1px solid var(--line);border-radius:6px}
  .ltab{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
- .lrow{display:grid;grid-template-columns:1fr 110px 110px 90px;gap:10px;padding:8px 14px;border-top:1px solid #f1f2f4;align-items:center}
+ .lrow{display:grid;grid-template-columns:1fr 110px 110px 130px;gap:10px;padding:8px 14px;border-top:1px solid #f1f2f4;align-items:center}
  .lrow.head{border-top:0;background:#fafbfc;font-size:12px;color:var(--dim);font-weight:600} .num{text-align:right;font-size:13px}
  .qrow{display:grid;grid-template-columns:1fr 210px 150px;gap:10px;padding:8px 14px;border-top:1px solid #f1f2f4;align-items:center}
  .name{font-weight:600;word-break:break-all} .dir{color:var(--dim);font-size:12px;word-break:break-all} .info{font-size:12px;color:#374151;margin-top:2px}
@@ -522,6 +524,18 @@ PAGE = r"""<!doctype html>
  .st-failed{background:#fee2e2;color:#991b1b} .st-skipped,.st-cancelled{background:#fef3c7;color:#92400e} .msg{font-size:12px;color:var(--dim);margin-top:2px}
  .small{padding:3px 9px;font-size:12px} h3{font-size:14px;margin:18px 0 8px} .empty{padding:50px;text-align:center;color:var(--dim)}
  #trash{border-color:#fca5a5;color:var(--red)} #trash:hover{background:#fef2f2}
+ .tcard{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+ .frames{display:grid;grid-template-columns:repeat(auto-fill,minmax(520px,1fr));gap:12px;margin-top:12px}
+ .pair{display:grid;grid-template-columns:1fr 1fr;gap:4px;cursor:zoom-in} .pair figure{margin:0;position:relative}
+ .pair img{width:100%;display:block;border-radius:4px;background:#000;aspect-ratio:16/9;object-fit:contain}
+ .pair figcaption{position:absolute;left:6px;top:6px;background:rgba(0,0,0,.65);color:#fff;font-size:11px;padding:1px 6px;border-radius:4px}
+ .good{color:var(--green);font-weight:700} .meh{color:#92400e;font-weight:700} .bad{color:var(--red);font-weight:700}
+ #viewer{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:20;display:none;flex-direction:column}
+ #viewer .vbar{display:flex;gap:8px;align-items:center;padding:10px 14px;color:#fff;flex-wrap:wrap} #viewer .vbar .lbl{color:#cbd5e1}
+ #viewer .vbar button{background:#1f2937;color:#fff;border-color:#374151} #viewer .vbar button.on{background:var(--accent);border-color:var(--accent)}
+ #viewer .vimg{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center} #viewer img{max-width:100%;max-height:100%}
+ #viewer.actual .vimg{display:block} #viewer.actual img{max-width:none;max-height:none}
+ .plexres{font-size:12px;margin-top:6px;white-space:pre-wrap}
  #log{white-space:pre-wrap;font:12px ui-monospace,Menlo,monospace;background:#111827;color:#d1d5db;padding:10px 14px;border-radius:8px;display:none;margin-bottom:12px}
  @media (max-width:720px){.lrow{grid-template-columns:1fr 80px 70px}.lrow>:nth-child(3){display:none}.qrow{grid-template-columns:1fr 110px}.qrow>:nth-child(2){display:none}}
 </style></head><body>
@@ -531,6 +545,7 @@ PAGE = r"""<!doctype html>
  <div id="log"></div>
  <div id="sh-status" class="card"><div class="empty">Loading…</div></div>
  <div id="sh-settings" class="card" style="display:none"></div>
+ <div id="tests"></div>
  <div id="sh-queue"></div>
  <h3 id="sh-ctitle">Files that match your rules</h3>
  <div class="bar" style="margin-bottom:10px">
@@ -541,6 +556,9 @@ PAGE = r"""<!doctype html>
  </div>
  <div id="sh-cands"></div>
 </main>
+<div id="viewer"><div class="vbar"><b id="vtitle"></b><button id="vb-o" onclick="flip('o')">Original</button><button id="vb-n" onclick="flip('n')">New</button>
+ <span class="lbl">Space or ←/→ flips · click the picture for actual size</span><span style="flex:1"></span><button onclick="vstep(-1)">‹ Prev</button><button onclick="vstep(1)">Next ›</button><button onclick="closeV()">✕ Close</button></div>
+ <div class="vimg" onclick="$('viewer').classList.toggle('actual')"><img id="vimg"></div></div>
 <script>
 const $=id=>document.getElementById(id);
 const human=n=>{const u=["B","KB","MB","GB","TB"];let i=0;n=n||0;while(n>=1024&&i<4){n/=1024;i++}return (i?n.toFixed(1):n)+" "+u[i]};
@@ -554,8 +572,8 @@ const post=async(u,b)=>(await fetch(u,{method:"POST",headers:{"Content-Type":"ap
 const GiB=1073741824,TARGET={4:16e6,3:6e6,2:3e6,1:1.5e6},RESL={4:"4K",3:"1080p",2:"720p",1:"SD",0:"?"};
 const resc=(w,h)=>{w=w||0;h=h||0;return w>=3200||h>=2000?4:w>=1800||h>=1000?3:w>=1200||h>=700?2:w?1:0};
 
-let sh=null,lib=null,showSet=false,qf="queued",candKey="",shDone=-1,scanned=null,cands=[],trash={files:0,bytes:0,dirs:[]};
-async function load(){try{sh=await (await fetch("/api/shrink")).json()}catch(e){return}
+let tests=[],sh=null,lib=null,showSet=false,qf="queued",candKey="",shDone=-1,scanned=null,cands=[],trash={files:0,bytes:0,dirs:[]};
+async function load(){try{sh=await (await fetch("/api/shrink")).json();tests=await (await fetch("/api/tests")).json()}catch(e){return}
  const sc=sh.scan;if(sh.done!==shDone||sc.scanned!==scanned){if(shDone>=0||scanned!==null)lib=null;if(sh.done!==shDone)loadTrash();shDone=sh.done;scanned=sc.scanned}
  if(!lib&&!sc.running)lib=await (await fetch("/api/library")).json();
  const i=$("scaninfo");i.className=sc.running?"run":"";
@@ -587,12 +605,16 @@ function render(){if(!sh)return;
  h+=`</div><div class="sbtns"><button onclick="setPause(${!s.paused})">${s.paused?"▶ Resume":"⏸ Pause"}</button>`+
   (c?'<button onclick="stopCur()">Stop this file</button>':"")+`<button onclick="toggleSet()">⚙ Settings</button></div></div>`;
  if(c)h+=`<div class="pbar"><span style="width:${c.pct}%"></span></div><div class="sub">${c.pct}%`+(c.fps&&c.fps!="0.00"?` · ${esc(c.fps)} fps`:"")+
-  (c.speed&&c.speed!="N/A"?` · ${esc(c.speed)} realtime`:"")+(c.eta?` · about ${dur(c.eta)} left in this step`:"")+` · started ${new Date(c.started*1000).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}</div>`;
+  (c.paused_for?` · <b class="meh">paused while Plex transcodes for ${esc(c.paused_for)}</b>`:"")+(c.speed&&c.speed!="N/A"&&!c.paused_for?` · ${esc(c.speed)} realtime`:"")+(c.eta?` · about ${dur(c.eta)} left in this step`:"")+` · started ${new Date(c.started*1000).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}</div>`;
  h+=`<div class="sub" style="margin-top:8px">Encoder: ${esc(sh.encoder)} · ${s.schedule_on&&s.start_hour!=s.end_hour?`runs ${s.start_hour}:00–${s.end_hour}:00`:"runs any time"} (NAS clock: ${esc(sh.now)} ${esc(sh.tz)})`+
   `${s.auto_queue?" · new matching files are queued automatically":""} · originals ${s.originals=="trash"?"go to _shrink_trash":"are deleted"} · saved so far: <b>${human(sh.saved)}</b> on ${sh.done} files</div>`;
+ const px=sh.plex||{};
+ h+=`<div class="sub">Plex: `+(!px.configured?`not connected (add it in ⚙ Settings so files being watched are left alone)`:!px.ok?`<span class="warn">${esc(px.error||"not reachable")}</span> — encoding carries on without it`:
+  `connected to ${esc(px.name)} · `+(px.playing.length?`watching now: ${px.playing.map(esc).join(", ")}`:"nobody watching")+(px.transcoding.length?` · <b class="meh">transcoding</b>`:"")+
+  (px.maps&&px.maps.length?"":` · <span class="warn">couldn't match Plex's paths to the library yet</span>`))+`</div>`;
  if(sh.nvenc_error&&s.encoder!="x265")h+=`<div class="sub warn">NVIDIA encoder not available: ${esc(sh.nvenc_error)}</div>`;
  $("sh-status").innerHTML=h;
- renderQueue();renderCands(false)}
+ renderTests();renderQueue();renderCands(false)}
 async function setPause(p){await post("/api/shrink/settings",{settings:{paused:p}});load()}
 async function stopCur(){if(!confirm("Stop encoding this file? The original stays as it is."))return;await post("/api/shrink/cancel");load()}
 
@@ -609,9 +631,25 @@ function toggleSet(){showSet=!showSet;const el=$("sh-settings");el.style.display
   `<label><div class="h"><input type="checkbox" id="set-auto_queue" ${s.auto_queue?"checked":""}> Queue new matching files automatically</div><div class="d">After every scan (twice a day), files that match the rules join the queue by themselves. Files that were kept or failed before aren't added again.</div></label>`+
   `<label><div class="h">After a successful re-encode, the original</div><select id="set-originals"><option value="trash">goes to _shrink_trash (safe)</option><option value="delete">is deleted</option></select><div class="d">Trash keeps using space until you empty it (button at the top).</div></label>`+
   `<label><div class="h">Encoder</div><select id="set-encoder"><option value="auto">Auto (NVIDIA if it works, else CPU)</option><option value="nvenc">NVIDIA GPU only</option><option value="x265">CPU (x265, slow but smallest files)</option></select><div class="d">Saving this also re-checks the GPU.</div></label>`+
+  `</div><div class="big2" style="margin-top:6px">Plex</div><div class="sgrid">`+
+  `<label><div class="h">Plex address</div><input type="search" id="set-plex_url" style="min-width:260px" placeholder="http://192.168.1.10:32400" value="${esc(s.plex_url||"")}"><div class="d">Your NAS's IP and port 32400.</div></label>`+
+  `<label><div class="h">Plex token</div><input type="password" id="set-plex_token" style="font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:7px;min-width:260px" placeholder="${s.plex_token_set?"saved — leave blank to keep":"paste your token"}">`+
+  `<div class="d">In Plex Web: open any movie › ⋯ › Get Info › View XML. The token is the part after <code>X-Plex-Token=</code> in the address bar.</div></label>`+
+  `<label><div class="h"><input type="checkbox" id="set-plex_wait_playing" ${s.plex_wait_playing?"checked":""}> Leave files alone while someone watches them</div><div class="d">They're postponed, and a finished file is only swapped in once playback stops.</div></label>`+
+  `<label><div class="h"><input type="checkbox" id="set-plex_pause_transcode" ${s.plex_pause_transcode?"checked":""}> Pause while Plex is transcoding video</div><div class="d">Frees the GPU for Plex. The encode resumes where it left off.</div></label>`+
+  `<label><div class="h"><input type="checkbox" id="set-plex_scan" ${s.plex_scan?"checked":""}> Tell Plex to rescan the folder after each swap</div><div class="d">The new file shows up in Plex right away.</div></label>`+
+  `<div><button onclick="plexTest()">Test Plex connection</button><div class="plexres" id="plexres"></div></div>`+
   `</div><button class="primary" onclick="saveSet()">Save settings</button> <button onclick="toggleSet()">Close</button> <span class="lbl" id="set-msg"></span>`;
  $("set-originals").value=s.originals;$("set-encoder").value=s.encoder}
-async function saveSet(){const n={schedule_on:$("set-schedule_on").checked,auto_queue:$("set-auto_queue").checked,originals:$("set-originals").value,encoder:$("set-encoder").value};
+async function plexTest(){const r=$("plexres");r.textContent="Connecting…";
+ const res=await post("/api/plex/test",{url:$("set-plex_url").value,token:$("set-plex_token").value});
+ if(!res.ok){r.innerHTML=`<span class="bad">✗ ${esc(res.error)}</span>`;return}
+ r.innerHTML=`<span class="good">✓ Connected to ${esc(res.name)}</span> (Plex ${esc(res.version||"")})\n`+res.libraries.map(l=>`${esc(l.title)}: ${l.locations.map(esc).join(", ")}`).join("\n")+"\n"+
+  (res.maps.length?"Path matching: "+res.maps.map(m=>`${esc(m.plex)} ↔ ${esc(m.ours)}`).join(", "):`<span class="warn">Couldn't match Plex's files to the library yet. Run a scan first; if it still fails, the two apps may be looking at different folders.</span>`)+
+  "\nSave settings to start using it."}
+async function saveSet(){const n={schedule_on:$("set-schedule_on").checked,auto_queue:$("set-auto_queue").checked,
+ plex_url:$("set-plex_url").value,plex_token:$("set-plex_token").value,plex_wait_playing:$("set-plex_wait_playing").checked,
+ plex_pause_transcode:$("set-plex_pause_transcode").checked,plex_scan:$("set-plex_scan").checked,originals:$("set-originals").value,encoder:$("set-encoder").value};
  for(const k of [...SETF.map(f=>f[0]),"start_hour","end_hour"])n[k]=$("set-"+k).value;
  sh.settings=await post("/api/shrink/settings",{settings:n});$("set-msg").textContent="Saved.";candKey="";load()}
 
@@ -627,7 +665,7 @@ function renderQueue(){const jobs=sh.jobs,grp=j=>j.status=="queued"||j.status=="
   (qf=="other"&&list.some(j=>j.status=="failed"||j.status=="cancelled")?`<button class="small" onclick="retryAll()">Retry failed</button>`:"")+`</div>`;
  h+=`<div class="ltab">`+list.slice(0,500).map(j=>{const p=j.newpath||j.path;
   const sz=j.after?`${human(j.before)} → <b>${human(j.after)}</b> <span class="save">−${human(j.before-j.after)}</span>`:human(j.before||0);
-  const act=j.status=="queued"?`<button class="small" onclick="rmJob(${j.id})">Remove</button>`:j.status=="running"?"":
+  const act=j.status=="queued"?`<button class="small" onclick='testFile(${JSON.stringify(j.path).replace(/'/g,"&#39;")})'>Test</button> <button class="small" onclick="rmJob(${j.id})">Remove</button>`:j.status=="running"?"":
    (j.status!="done"?`<button class="small" onclick="retryJob(${j.id})">Retry</button> `:"")+`<button class="small" onclick="rmJob(${j.id})">✕</button>`;
   return `<div class="qrow"><div><span class="name">${esc(bn(p))}</span><span class="st st-${j.status}">${STL[j.status]||j.status}</span><div class="dir">${esc(dn(p))}</div>${j.msg?`<div class="msg">${esc(j.msg)}</div>`:""}</div>`+
    `<div class="num">${sz}</div><div class="num">${act}</div></div>`}).join("")+
@@ -652,7 +690,7 @@ function renderCands(force){if(!sh)return;const s=sh.settings;
   cands.slice(0,300).map((x,i)=>{const rc=resc(x.w,x.h);
    const info=[`<b>${RESL[rc]}</b>`,codec(x.c),x.vb?br(x.vb):"",x.d?dur(x.d):"",esc(x.a||""),esc(x.src||"")].filter(Boolean).join(" · ");
    return `<div class="lrow"><div><div class="name">${esc(bn(x.p))}</div><div class="dir">${esc(dn(x.p))}</div><div class="info">${info}</div></div>`+
-    `<div class="num">${human(x.s)}</div><div class="num muted">${human(x.e.after)}</div><div class="num"><button class="small" onclick="addOne(${i})">Add</button></div></div>`}).join("")+
+    `<div class="num">${human(x.s)}</div><div class="num muted">${human(x.e.after)}</div><div class="num"><button class="small" onclick="testFile(cands[${i}].p)">Test</button> <button class="small" onclick="addOne(${i})">Add</button></div></div>`}).join("")+
   (cands.length>300?`<div class="empty">Showing the 300 biggest — "Add all" adds all ${cands.length}.</div>`:"")+
   (cands.length?"":`<div class="empty">${lib.length?"Nothing left that matches the rules.":"No videos found yet — check the folders in the compose file, then Scan now."}</div>`)+`</div>`}
 async function addOne(i){await post("/api/shrink/add",{paths:[cands[i].p]});load()}
@@ -660,6 +698,39 @@ async function addAll(){const s=sh.settings;
  if(!confirm(`Add ${cands.length} files to the queue?\n\nThey run one at a time, biggest first`+(s.schedule_on&&s.start_hour!=s.end_hour?`, between ${s.start_hour}:00 and ${s.end_hour}:00.`:".")+
   `\nEach new file is checked before it replaces the original, and originals ${s.originals=="trash"?"go to _shrink_trash":"are deleted"}.`))return;
  await post("/api/shrink/add",{paths:cands.map(x=>x.p)});load()}
+
+// ------------------------------------------------------------ test encodes
+async function testFile(p){const cq=prompt(`Test a 90-second sample of\n${bn(p)}\n\nQuality (CQ) to try — lower is better and bigger:`,sh.settings.cq);if(cq===null)return;
+ await post("/api/test",{path:p,cq:+cq||sh.settings.cq});load();window.scrollTo({top:0,behavior:"smooth"})}
+async function delTest(id){await post("/api/test/delete",{id});load()}
+async function addTested(p){await post("/api/shrink/add",{paths:[p]});load()}
+const tclock=s=>{s=Math.round(s);return `${Math.floor(s/3600)}:${String(Math.floor(s/60)%60).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`};
+let testKey="";
+function renderTests(){const el=$("tests");const key=JSON.stringify([tests,sh.jobs.map(j=>j.path+j.status)]);if(key==testKey)return;testKey=key;
+ if(!tests.length){el.innerHTML="";return}
+ el.innerHTML=`<h3 style="margin-top:4px">Test encodes</h3>`+tests.map(t=>{
+  let h=`<div class="tcard"><div class="srow"><div><span class="name">${esc(bn(t.path))}</span> <span class="lbl">· CQ ${t.cq}${t.encoder?" · "+(t.encoder=="nvenc"?"NVIDIA":"CPU x265"):""}</span></div><div class="sbtns">`+
+   (t.status=="done"?`<a href="/tests/${t.id}/orig.mkv"><button class="small">⬇ Original clip</button></a><a href="/tests/${t.id}/new.mkv"><button class="small">⬇ New clip</button></a>`+
+    (sh.jobs.some(j=>j.path==t.path&&j.status!="failed")?"":`<button class="small" onclick='addTested(${JSON.stringify(t.path).replace(/'/g,"&#39;")})'>Add to queue</button>`):"")+
+   (t.status!="running"?`<button class="small" onclick="delTest('${t.id}')">✕</button>`:"")+`</div></div>`;
+  if(t.status=="queued"||t.status=="running")h+=`<div class="pbar"><span style="width:${t.pct||0}%"></span></div><div class="sub">${esc(t.phase||"Waiting")} · ${t.pct||0}%</div>`;
+  if(t.status=="failed")h+=`<div class="sub bad">Test failed: ${esc(t.error||"")}</div>`;
+  if(t.status=="done"){const cls=t.score==null?"":t.verdict=="looks the same"||t.verdict=="very close"?"good":t.verdict.startsWith("close")?"meh":"bad";
+   h+=`<div class="sub">Sample: ${Math.round(t.clip)} s from ${tclock(t.start)} · video ${br(t.vbr_orig)} → <b>${br(t.vbr_new)}</b>`+
+    ` · whole file ≈ ${human(t.size)} → <b>${human(t.projected)}</b>`+(t.ceiling?(t.projected>t.ceiling?` <span class="meh">(over the ${human(t.ceiling)} ceiling, so the real run would squeeze it to fit)</span>`:` (under the ${human(t.ceiling)} ceiling)`):"")+
+    (t.score!=null?` · ${t.metric} <span class="${cls}">${t.metric=="VMAF"?t.score.toFixed(1):t.score.toFixed(4)} — ${esc(t.verdict)}</span>`:"")+`</div>`+
+    `<div class="frames">`+(t.frames||[]).map((f,i)=>`<div class="pair" onclick="openV('${t.id}',${i})"><figure><img loading="lazy" src="/tests/${t.id}/${f.o}"><figcaption>Original · ${tclock(f.at)}</figcaption></figure>`+
+     `<figure><img loading="lazy" src="/tests/${t.id}/${f.n}"><figcaption>New</figcaption></figure></div>`).join("")+`</div>`}
+  return h+`</div>`}).join("")}
+let V={t:null,i:0,k:"o"};
+function openV(id,i){V={t:tests.find(t=>t.id==id),i,k:"o"};$("viewer").style.display="flex";$("viewer").classList.remove("actual");showV()}
+function showV(){const f=V.t.frames[V.i];$("vimg").src=`/tests/${V.t.id}/${f[V.k]}`;$("vtitle").textContent=`${bn(V.t.path)} · ${tclock(f.at)} · ${V.k=="o"?"ORIGINAL":"NEW (CQ "+V.t.cq+")"}`;
+ $("vb-o").classList.toggle("on",V.k=="o");$("vb-n").classList.toggle("on",V.k=="n")}
+function flip(k){V.k=k||(V.k=="o"?"n":"o");showV()}
+function vstep(d){V.i=(V.i+d+V.t.frames.length)%V.t.frames.length;showV()}
+function closeV(){$("viewer").style.display="none"}
+document.addEventListener("keydown",e=>{if($("viewer").style.display!="flex")return;
+ if(e.key==" "||e.key=="ArrowLeft"||e.key=="ArrowRight"){e.preventDefault();flip()}else if(e.key=="Escape")closeV();else if(e.key=="ArrowDown")vstep(1);else if(e.key=="ArrowUp")vstep(-1)});
 
 load();loadTrash();setInterval(load,3000);
 </script></body></html>"""
@@ -683,6 +754,14 @@ def serve(state, a, roots):
             save(state, state_path)
 
     shrinker = engine.Shrinker(sys.modules[__name__], roots, a.out, replaced)
+
+    def library_paths():
+        with lock:
+            return [x["p"] for x in state.get("library", [])]
+
+    plex = plexmod.Plex(lambda: shrinker.settings, library_paths)
+    shrinker.plex = plex
+    tests = tester.Tester(shrinker, a.out)
 
     def start_scan():
         if STATUS["running"]:
@@ -766,8 +845,30 @@ def serve(state, a, roots):
                     self.send(200, json.dumps(state.get("library", [])))
             elif path == "/api/trash":
                 self.send(200, json.dumps(trash_info(roots)))
+            elif path == "/api/tests":
+                self.send(200, json.dumps(tests.list()))
+            elif path.startswith("/tests/"):
+                parts = path.split("/")
+                f = tests.file(parts[2], parts[3]) if len(parts) == 4 else None
+                if not f:
+                    return self.send(404, "{}")
+                self.send_file(f)
             else:
                 self.send(404, "{}")
+
+        def send_file(self, f):
+            size = os.path.getsize(f)
+            self.send_response(200)
+            if f.endswith(".jpg"):
+                self.send_header("Content-Type", "image/jpeg")
+            else:
+                self.send_header("Content-Type", "video/x-matroska")
+                self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(f)}"')
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            with open(f, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
 
         def do_POST(self):
             if not self.authed():
@@ -781,6 +882,13 @@ def serve(state, a, roots):
                 if not body.get("confirm"):
                     return self.send(400, json.dumps({"error": "not confirmed"}))
                 return self.send(200, json.dumps(empty_trash(roots)))
+            if path == "/api/test":
+                return self.send(200, json.dumps(tests.start(body.get("path", ""), body.get("cq"))))
+            if path == "/api/test/delete":
+                return self.send(200, json.dumps(tests.delete(body.get("id", ""))))
+            if path == "/api/plex/test":
+                tok = body.get("token") or shrinker.settings["plex_token"]
+                return self.send(200, json.dumps(plex.check(body.get("url") or shrinker.settings["plex_url"], tok)))
             if path.startswith("/api/shrink/"):
                 act, ids = path.rsplit("/", 1)[1], [int(i) for i in body.get("ids", [])]
                 res = {"add": lambda: shrinker.add(list(body.get("paths", []))),
